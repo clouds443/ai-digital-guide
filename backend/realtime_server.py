@@ -19,8 +19,9 @@ ENV_PATH = os.path.join(BACKEND_DIR, ".env")
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-from knowledge_base import DEFAULT_DOCS_DIR, get_digital_human_config, init_knowledge_base  # noqa: E402
+from knowledge_base import get_digital_human_config, init_knowledge_base  # noqa: E402
 from rag_service import EMOTION_LABELS, RAGService, classify_emotion, classify_turn_emotion  # noqa: E402
+from rag_vector import index_directory  # noqa: E402
 from asr_service import apply_asr_hotword_corrections, asr_hotword_prompt  # noqa: E402
 from asr_correction_service import correct_asr_text  # noqa: E402
 from tts_service import synthesize_speech, tts_status  # noqa: E402
@@ -39,8 +40,10 @@ def load_env() -> None:
 
 
 load_env()
-init_knowledge_base(DEFAULT_DOCS_DIR)
-rag = RAGService()
+init_knowledge_base()
+# The realtime process must not hold the Flask process's local Qdrant lock.
+realtime_index = index_directory()
+rag = RAGService(index_path=realtime_index.with_name(realtime_index.name + "-realtime"))
 
 
 def import_status(name: str) -> bool:

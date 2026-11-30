@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
+from threading import RLock
 from collections import Counter
 from xml.etree import ElementTree as ET
 
@@ -19,6 +21,7 @@ from runtime_paths import asset_path, runtime_path
 
 ROOT_DIR = asset_path()
 DEFAULT_DOCS_DIR = asset_path("20260323113204906", "示范景区公开资料包")
+_KNOWLEDGE_LOCK = RLock()
 DATA_DIR = runtime_path("knowledge")
 ADMIN_DOCS_FILE = os.path.join(DATA_DIR, "admin_knowledge.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "digital_human_config.json")
@@ -478,8 +481,7 @@ def annotate_route_recommendations(routes, context=None):
 
 
 def ensure_data_dir():
-    if not os.path.exists(DATA_DIR):
-        os.makedirs(DATA_DIR)
+    os.makedirs(DATA_DIR, exist_ok=True)
 
 
 def read_json_file(path, default):
@@ -511,13 +513,19 @@ def write_json_file(path, data):
         raise
 
 
-def read_docx(filepath):
+def configured_docs_dir():
+    return os.getenv("RAG_DOCS_DIR", "").strip() or DEFAULT_DOCS_DIR
+
+
+def read_docx(filepath, structured=False):
     text_parts = []
     try:
         with zipfile.ZipFile(filepath) as z:
             xml_content = z.read("word/document.xml")
             tree = ET.fromstring(xml_content)
             ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            if structured:
+                return "\n".join(_word_blocks(tree.find(ns + "body"), ns))
             for p in tree.iter(ns + "p"):
                 texts = [t.text for t in p.iter(ns + "t") if t.text]
                 if texts:
@@ -525,6 +533,37 @@ def read_docx(filepath):
     except Exception as exc:
         print("Error reading {0}: {1}".format(filepath, exc))
     return "\n".join(text_parts)
+
+
+def _word_blocks(body, ns):
+    def text(element):
+        return "".join(t.text for t in element.iter(ns + "t") if t.text).strip()
+
+    previous_paragraph = ""
+    for block in body:
+        if block.tag == ns + "p":
+            paragraph = text(block)
+            if paragraph:
+                previous_paragraph = paragraph
+                yield paragraph
+        elif block.tag == ns + "tbl":
+            rows = [[text(cell) for cell in row.findall(ns + "tc")] for row in block.findall(ns + "tr")]
+            if not rows:
+                continue
+            headers = rows[0]
+            scenic_table = {"景点ID", "景点名称"}.issubset(headers)
+            if scenic_table or (len(headers) >= 2 and headers[0] in {"项目", "类别", "票种"}):
+                for row in rows[1:]:
+                    fields = {name: value for name, value in zip(headers, row) if name and value}
+                    if scenic_table and fields.get("景点ID") and fields.get("景点名称"):
+                        identity = ["景点ID：" + fields.pop("景点ID"), "景点名称：" + fields.pop("景点名称")]
+                        yield "｜".join(identity + [f"{name}：{value}" for name, value in fields.items()])
+                    elif fields:
+                        context = [f"章节：{previous_paragraph}"] if headers[0] == "项目" and 0 < len(previous_paragraph) <= 60 else []
+                        yield "｜".join(context + [f"{name}：{value}" for name, value in fields.items()])
+            else:
+                for row in rows:
+                    yield "｜".join(value for value in row if value)
 
 
 def _read_pdf_with_local_libraries(filepath):
@@ -921,7 +960,7 @@ def extract_knowledge_file(filepath, filename):
 
     ocr_metadata = {}
     if ext == ".docx":
-        text = read_docx(filepath)
+        text = read_docx(filepath, structured=True)
     else:
         # 用户要求所有 PDF 统一走 PaddleOCR，保证扫描版和文本版处理链路一致。
         text, ocr_metadata = paddleocr_pdf_to_text(filepath)
@@ -959,6 +998,56 @@ def chunk_text(text, chunk_size=520, overlap=90):
     if current.strip():
         chunks.append(current.strip())
     return chunks or ([text.strip()] if text.strip() else [])
+
+
+def _bounded_text(text, limit, overlap=48):
+    while len(text) > limit:
+        endings = [text.rfind(mark, limit - 64, limit) for mark in "。！？；，｜"]
+        end = max(endings) + 1
+        if end <= overlap:
+            end = limit
+        yield text[:end].strip()
+        start = end - overlap
+        # Prefer an overlap beginning at a sentence or field boundary.
+        next_boundary = re.search(r"[。！？；｜]", text[start:end - 12])
+        if next_boundary:
+            start += next_boundary.end()
+        text = text[start:].strip()
+    if text:
+        yield text
+
+
+def _semantic_blocks(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("景点ID：") or "｜景点名称：" not in line:
+            yield from _bounded_text(line, 320)
+            continue
+
+        scenic_id, name, *fields = line.split("｜")
+        identity = f"{scenic_id}｜{name}"
+        if fields and fields[0].startswith("景区名称："):
+            identity += "｜" + fields.pop(0)
+        budget = 320 - len(identity) - 1
+        if not fields or budget < 100:
+            yield from _bounded_text(line, 320)
+            continue
+
+        passage = ""
+        for field in fields:
+            label, separator, value = field.partition("：")
+            head = label + separator if separator and len(label) < 30 else ""
+            content = value if head else field
+            for piece in _bounded_text(content, budget - len(head)):
+                part = head + piece
+                if passage and len(passage) + len(part) + 1 > budget:
+                    yield f"{identity}｜{passage}"
+                    passage = ""
+                passage = (passage + "｜" if passage else "") + part
+        if passage:
+            yield f"{identity}｜{passage}"
 
 
 def normalize_excerpt(text, limit=420):
@@ -1172,7 +1261,7 @@ def _base_document_view(path):
 
 
 def list_base_documents(docs_dir=None):
-    docs_dir = docs_dir or DEFAULT_DOCS_DIR
+    docs_dir = docs_dir or configured_docs_dir()
     if not os.path.exists(docs_dir):
         return []
     documents = []
@@ -1219,40 +1308,86 @@ def build_admin_knowledge_view(docs_dir=None):
 
 class KnowledgeBase(object):
     def __init__(self, docs_dir=None):
-        self.docs_dir = docs_dir or DEFAULT_DOCS_DIR
+        self.docs_dir = docs_dir or configured_docs_dir()
+        self._explicit_docs_dir = bool(docs_dir or os.getenv("RAG_DOCS_DIR", "").strip())
         self.chunks = []
+        self._semantic_passages = {}
+        self._seen_passages = set()
+        self.revision = 0
+        self._admin_file_stamp = None
         self.chunk_tokens = []
         self.idf = {}
         self.scenics = []
         self._loaded = False
 
     def reload(self):
-        self._loaded = False
-        self.load_documents()
+        with _KNOWLEDGE_LOCK:
+            self._loaded = False
+            self.load_documents()
 
     def load_documents(self):
-        if self._loaded:
-            return
-        self.chunks = []
-        self._load_docx_documents()
-        self._load_admin_documents()
-        self._build_index()
-        self.scenics = self._build_scenic_index()
-        self._loaded = True
-        print("Knowledge loaded: {0} chunks, {1} scenic spots".format(len(self.chunks), len(self.scenics)))
+        with _KNOWLEDGE_LOCK:
+            try:
+                stats = os.stat(ADMIN_DOCS_FILE)
+                stamp = (stats.st_ino, stats.st_mtime_ns, stats.st_size)
+            except FileNotFoundError:
+                stamp = None
+            if self._loaded and self._admin_file_stamp == stamp:
+                return
+            self.chunks = []
+            self._semantic_passages = {}
+            self._seen_passages = set()
+            self._load_docx_documents()
+            self._load_admin_documents()
+            self._build_index()
+            self.scenics = self._build_scenic_index()
+            self.revision += 1
+            self._admin_file_stamp = stamp
+            self._loaded = True
+            print("Knowledge loaded: {0} chunks, {1} scenic spots".format(len(self.chunks), len(self.scenics)))
+
+    def semantic_snapshot(self):
+        with _KNOWLEDGE_LOCK:
+            if self._explicit_docs_dir and not os.path.isdir(self.docs_dir):
+                raise FileNotFoundError(f"RAG 资料目录不存在：{self.docs_dir}")
+            self.load_documents()
+            return self.revision, tuple(self._semantic_passages.values())
+
+    def semantic_passages(self):
+        return self.semantic_snapshot()[1]
+
+    def _index_semantic_text(self, text, document_id, title, source, doc_type):
+        for content in _semantic_blocks(text):
+            normalized = " ".join(content.split())
+            if normalized in self._seen_passages:
+                continue
+            self._seen_passages.add(normalized)
+            chunk_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{document_id}\n{title}\n{doc_type}\n{normalized}"))
+            self._semantic_passages[chunk_id] = {
+                "id": chunk_id,
+                "document_id": document_id,
+                "title": title,
+                "source": source,
+                "type": doc_type,
+                "content": content,
+                "excerpt": normalize_excerpt(content),
+            }
 
     def _load_docx_documents(self):
-        if not os.path.exists(self.docs_dir):
+        if not os.path.isdir(self.docs_dir):
             print("Docs dir not found: {0}".format(self.docs_dir))
             return
-        for filename in os.listdir(self.docs_dir):
+        for filename in sorted(os.listdir(self.docs_dir)):
             if not filename.lower().endswith(".docx"):
                 continue
             path = os.path.join(self.docs_dir, filename)
             text = clean_extracted_document_text(read_docx(path))
+            structured = clean_extracted_document_text(read_docx(path, structured=True))
+            self._index_semantic_text(structured, filename, filename, filename, "docx")
             for index, chunk in enumerate(chunk_text(text)):
                 self.chunks.append({
                     "id": "{0}_c{1}".format(filename, index),
+                    "document_id": filename,
                     "title": filename,
                     "source": filename,
                     "type": "docx",
@@ -1266,9 +1401,14 @@ class KnowledgeBase(object):
             content = clean_extracted_document_text(doc.get("content", ""))
             if not content.strip():
                 continue
+            self._index_semantic_text(
+                content, doc.get("id", "admin"), doc.get("title", "管理员知识"),
+                "管理员知识库", doc.get("type", "讲解词"),
+            )
             for index, chunk in enumerate(chunk_text(content)):
                 self.chunks.append({
                     "id": "{0}_c{1}".format(doc.get("id", "admin"), index),
+                    "document_id": doc.get("id", "admin"),
                     "title": doc.get("title", "管理员知识"),
                     "source": "管理员知识库",
                     "type": doc.get("type", "讲解词"),
@@ -1327,8 +1467,9 @@ class KnowledgeBase(object):
         return summary[:120] + ("..." if len(summary) > 120 else "。")
 
     def search(self, query, n_results=6):
-        self.load_documents()
-        return self._search_loaded(query, n_results)
+        with _KNOWLEDGE_LOCK:
+            self.load_documents()
+            return self._search_loaded(query, n_results)
 
     def _search_loaded(self, query, n_results=6):
         if not self.chunks:
@@ -1344,12 +1485,13 @@ class KnowledgeBase(object):
         results = []
         for score, idx, chunk in scored[:n_results]:
             content = chunk["content"]
-            if idx > 0 and self.chunks[idx - 1]["source"] == chunk["source"]:
+            if idx > 0 and self.chunks[idx - 1]["document_id"] == chunk["document_id"]:
                 content = self.chunks[idx - 1]["content"][-120:] + "\n" + content
-            if idx < len(self.chunks) - 1 and self.chunks[idx + 1]["source"] == chunk["source"]:
+            if idx < len(self.chunks) - 1 and self.chunks[idx + 1]["document_id"] == chunk["document_id"]:
                 content = content + "\n" + self.chunks[idx + 1]["content"][:120]
             results.append({
                 "id": chunk["id"],
+                "document_id": chunk["document_id"],
                 "source": chunk["source"],
                 "title": chunk.get("title", ""),
                 "type": chunk.get("type", ""),
@@ -1399,22 +1541,23 @@ def list_admin_documents():
 
 
 def add_admin_document(title, content, doc_type="讲解词", metadata=None, reload_index=True):
-    docs = list_admin_documents()
     metadata = dict(metadata or {})
     content = clean_extracted_document_text(content)
     metadata["quality_report"] = analyze_knowledge_quality(content, title)
     doc = {
-        "id": "kb-{0}".format(int(time.time() * 1000)),
+        "id": "kb-" + uuid.uuid4().hex,
         "title": title.strip() or "未命名知识",
         "content": content.strip(),
         "type": doc_type.strip() or "讲解词",
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     doc["metadata"] = metadata
-    docs.insert(0, doc)
-    write_json_file(ADMIN_DOCS_FILE, docs)
-    if reload_index:
-        get_knowledge_base().reload()
+    with _KNOWLEDGE_LOCK:
+        docs = list_admin_documents()
+        docs.insert(0, doc)
+        write_json_file(ADMIN_DOCS_FILE, docs)
+        if reload_index:
+            get_knowledge_base().reload()
     return doc
 
 
@@ -1475,11 +1618,14 @@ def add_admin_document_from_file(file_storage, doc_type="文史资料", title_pr
 
 
 def delete_admin_document(doc_id):
-    docs = list_admin_documents()
-    kept = [doc for doc in docs if doc.get("id") != doc_id]
-    write_json_file(ADMIN_DOCS_FILE, kept)
-    get_knowledge_base().reload()
-    return len(kept) != len(docs)
+    with _KNOWLEDGE_LOCK:
+        docs = list_admin_documents()
+        kept = [doc for doc in docs if doc.get("id") != doc_id]
+        if len(kept) == len(docs):
+            return False
+        write_json_file(ADMIN_DOCS_FILE, kept)
+        get_knowledge_base().reload()
+        return True
 
 
 def get_digital_human_config():
@@ -1667,14 +1813,16 @@ _kb = None
 
 def init_knowledge_base(docs_dir=None):
     global _kb
-    _kb = KnowledgeBase(docs_dir)
-    _kb.load_documents()
-    return _kb
+    with _KNOWLEDGE_LOCK:
+        kb = KnowledgeBase(docs_dir)
+        kb.load_documents()
+        _kb = kb
+        return kb
 
 
 def get_knowledge_base():
     global _kb
-    if _kb is None:
-        _kb = KnowledgeBase()
-        _kb.load_documents()
-    return _kb
+    with _KNOWLEDGE_LOCK:
+        if _kb is None:
+            return init_knowledge_base()
+        return _kb

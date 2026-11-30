@@ -34,7 +34,8 @@ class EvaluationCancelled(Exception):
     pass
 
 
-def load_backend_env(env_path=ENV_PATH):
+def load_backend_env(env_path=None):
+    env_path = env_path or ENV_PATH
     selected_path = env_path if os.path.exists(env_path) else ASSET_ENV_PATH
     if not os.path.exists(selected_path):
         return
@@ -463,6 +464,7 @@ def evaluate(mode="local", dataset_path=DEFAULT_DATASET, progress_callback=None,
                 },
                 "answer": answer,
                 "answer_provider": answer_provider,
+                "retrieval_mode": result.get("retrieval_mode", ""),
                 "score": scored["score"],
                 "hit_detail": {
                     "include_hits": scored["include_hits"],

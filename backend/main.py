@@ -16,7 +16,6 @@ from asr_service import asr_status, save_uploaded_audio, transcribe_audio
 from asr_correction_service import correct_asr_text
 from auth_service import check_auth_db, get_current_user, init_auth_db, is_demo_auth_fallback_enabled, login_user, register_user, require_role
 from knowledge_base import (
-    DEFAULT_DOCS_DIR,
     add_admin_document,
     add_admin_document_from_file,
     add_feedback,
@@ -75,7 +74,7 @@ def load_env():
 
 
 load_env()
-init_knowledge_base(DEFAULT_DOCS_DIR)
+init_knowledge_base()
 init_auth_db()
 rag = RAGService()
 chat_log = []
@@ -518,7 +517,7 @@ def feedback():
 @require_role("admin")
 def admin_knowledge():
     if request.method == "GET":
-        return jsonify(build_admin_knowledge_view(DEFAULT_DOCS_DIR))
+        return jsonify(build_admin_knowledge_view(get_knowledge_base().docs_dir))
     data = request.get_json(silent=True) or {}
     title = data.get("title", "")
     content = data.get("content", "")
@@ -662,7 +661,7 @@ def admin_evaluation_export():
         BytesIO(content),
         mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         as_attachment=True,
-        attachment_filename=filename,
+        download_name=filename,
     )
 
 

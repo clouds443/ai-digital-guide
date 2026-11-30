@@ -1,0 +1,6 @@
+/.venv/
+/.cache/
+/backend/.env
+__pycache__/
+*.py[cod]
+/scenic-docs/
